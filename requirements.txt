@@ -1,7 +1,5 @@
 streamlit
 pandas
 plotly
-streamlit-modal
-streamlit-aggrid
 tinydb
 openpyxl

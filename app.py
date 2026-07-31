@@ -1,207 +1,111 @@
 import datetime
+from io import BytesIO
+
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-def calcular_cronograma_macro(data_lancamento: datetime.date, additional_info: dict = None) -> tuple:
-    offsets = {
-        "CONCEPÇÃO DO PRODUTO": (0, 180),
-        "INCORPORAÇÃO": (180, 420),
-        "ANTEPROJETOS": (240, 390),
-        "PROJETOS EXECUTIVOS": (330, 660),
-        "ORÇAMENTO": (390, 690),
-        "PLANEJAMENTO": (435, 720),
-        "LANÇAMENTO": (240, 540),
-        "PRÉ-OBRA": (420, 720),
+from cronograma import (
+    DEFAULT_OFFSETS,
+    STATUS_OPCOES,
+    calcular_cronograma_macro,
+    carregar_projeto,
+    excluir_projeto,
+    listar_projetos,
+    salvar_projeto,
+)
+from grafico import criar_grafico_macro
+
+PALETTE_LOOKUP = {
+    "Default": None,
+    "Viridis": px.colors.sequential.Viridis,
+    "Cividis": px.colors.sequential.Cividis,
+    "Plotly": px.colors.qualitative.Plotly,
+    "Dark2": px.colors.qualitative.Dark2,
+}
+
+
+def _offsets_para_df(offsets: dict) -> pd.DataFrame:
+    return pd.DataFrame(
+        [{"Tarefa": t, "Início (dias)": v[0], "Término (dias)": v[1]} for t, v in offsets.items()]
+    )
+
+
+def _df_para_offsets(offsets_df: pd.DataFrame) -> dict:
+    return {
+        row["Tarefa"]: (int(row["Início (dias)"]), int(row["Término (dias)"]))
+        for _, row in offsets_df.iterrows()
     }
-    day_zero = data_lancamento - datetime.timedelta(days=offsets["LANÇAMENTO"][1])
-    records = []
 
-    for tarefa, (i0, i1) in offsets.items():
-        start = day_zero + datetime.timedelta(days=i0)
-        end = day_zero + datetime.timedelta(days=i1)
-        record = {"Tarefa": tarefa.upper(), "Início": start, "Término": end}
-        if additional_info and tarefa.upper() in additional_info:
-            record.update(additional_info[tarefa.upper()])
-        else:
-            record.update({"Responsável": "N/A", "Status": "Pendente", "Notas": ""})
-        records.append(record)
 
-    tarefas_ordenadas = [
-        "CONCEPÇÃO DO PRODUTO", "INCORPORAÇÃO", "ANTEPROJETOS", "PROJETOS EXECUTIVOS",
-        "ORÇAMENTO", "PLANEJAMENTO", "LANÇAMENTO", "PRÉ-OBRA"
-    ]
+def _resetar_estado():
+    for chave in ["offsets_df", "df", "nome_projeto", "offsets_editor", "tarefas_editor"]:
+        st.session_state.pop(chave, None)
 
-    df = pd.DataFrame(records)
-    df["Início"] = pd.to_datetime(df["Início"])
-    df["Término"] = pd.to_datetime(df["Término"])
-    df["Tarefa"] = pd.Categorical(df["Tarefa"], categories=tarefas_ordenadas, ordered=True)
-    df = df.sort_values("Tarefa").reset_index(drop=True)
 
-    return df, day_zero
+def _exportar_excel(df: pd.DataFrame) -> bytes:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Cronograma")
+    return buffer.getvalue()
 
-def criar_grafico_macro(df: pd.DataFrame, data_lanc: datetime.date, color_sequence=None) -> px.timeline:
-    hoje = datetime.date.today()
-    lancamento = data_lanc
-    inicio_projeto = df["Início"].min()
-    max_date = df["Término"].max()
-
-    # Definir o fim do período ao final do último Término + um mês
-    if max_date.day != 1:
-        next_month = (max_date.replace(day=1) + pd.Timedelta(days=32)).replace(day=1)
-    else:
-        next_month = max_date
-    total_months = (next_month.year - inicio_projeto.year) * 12 + (next_month.month - inicio_projeto.month) + 1
-    end_period = (inicio_projeto + pd.DateOffset(months=total_months))
-
-    # Montar lista de ticks com datas no formato MMM-YY
-    tickvals = []
-    ticktext = []
-    current_month = inicio_projeto.replace(day=1)
-    for _ in range(total_months):
-        tickvals.append(current_month)
-        ticktext.append(current_month.strftime("%b-%y").capitalize())  # Ex: 'Ago-25'
-        # incrementar mês
-        year = current_month.year + ((current_month.month) // 12)
-        month = ((current_month.month) % 12) + 1
-        current_month = current_month.replace(year=year, month=month)
-    
-    fig = px.timeline(
-        df,
-        x_start="Início",
-        x_end="Término",
-        y="Tarefa",
-        color="Tarefa",
-        height=650,
-        color_discrete_sequence=color_sequence,
-        hover_data=["Responsável", "Status", "Notas"]
-    )
-
-    # Marcos verticais
-    for data, cor, texto in [
-        (inicio_projeto, "green", "INÍCIO DO PROJETO"),
-        (hoje, "red", "HOJE"),
-        (lancamento, "blue", "LANÇAMENTO"),
-        (lancamento + datetime.timedelta(days=120), "purple", "INÍCIO DE OBRAS")
-    ]:
-        fig.add_shape(
-            type="line",
-            x0=data,
-            x1=data,
-            y0=0,
-            y1=1,
-            xref="x",
-            yref="paper",
-            line=dict(color=cor, width=2, dash="dot"),
-        )
-        fig.add_annotation(
-            x=data,
-            y=1,
-            xref="x",
-            yref="paper",
-            text=texto,
-            font=dict(color=cor, size=12),
-            showarrow=False,
-            xanchor="center",
-            yanchor="bottom"
-        )
-
-    # Eixo x com datas Month-Year no formato desejado
-    fig.update_xaxes(
-        tickvals=tickvals,
-        ticktext=ticktext,
-        range=[inicio_projeto, end_period],
-        showgrid=True,
-        gridcolor="lightgray",
-        dtick="M1"
-    )
-
-    fig.update_yaxes(showgrid=True, gridcolor="lightgray", title_text=None, title_font={'size': 16})
-
-    # Linhas de fundo alternadas
-    n = len(df)
-    for i in range(n):
-        if i % 2 == 0:
-            y0 = 1 - (i + 1) / n
-            y1 = 1 - i / n
-            fig.add_shape(
-                type="rect",
-                xref="paper",
-                yref="paper",
-                x0=0,
-                x1=1,
-                y0=y0,
-                y1=y1,
-                fillcolor="lightgray",
-                opacity=0.2,
-                line_width=0,
-                layer="below"
-            )
-
-    # Datas visíveis, deslocadas
-    deslocamento = pd.Timedelta(days=3)
-    annotations = []
-    for _, row in df.iterrows():
-        ini = row["Início"]
-        ter = row["Término"]
-        if pd.notnull(ini):
-            annotations.append(dict(
-                x=ini - deslocamento,
-                y=row["Tarefa"],
-                text=f"<b>{ini:%d-%m-%Y}</b>",
-                showarrow=False,
-                font=dict(color="black", size=12),
-                xanchor="right",
-                yanchor="middle"
-            ))
-        if pd.notnull(ter):
-            annotations.append(dict(
-                x=ter + deslocamento,
-                y=row["Tarefa"],
-                text=f"<b>{ter:%d-%m-%Y}</b>",
-                showarrow=False,
-                font=dict(color="black", size=12),
-                xanchor="left",
-                yanchor="middle"
-            ))
-
-    fig.update_layout(
-        annotations=annotations,
-        margin=dict(l=250, r=40, t=20, b=40),
-        showlegend=False
-    )
-
-    return fig
 
 def main():
     st.set_page_config(page_title="IDBCOLAB - COMITÊ DE PRODUTO", layout="wide")
-    st.sidebar.image(
-        "https://raw.githubusercontent.com/ciceromayk/idbcolab-referencia/main/LOGO%20IDBCOLAB.png",
-        use_container_width=True
-    )
+
+    st.sidebar.image("LOGO IDBCOLAB.png", use_container_width=True)
     st.sidebar.markdown("## IDIBRA PARTICIPAÇÕES")
-    nome = st.sidebar.text_input("📝 Nome do Projeto")
-    data_lanc = st.sidebar.date_input("📅 LANÇAMENTO:", value=datetime.date.today(), format="DD-MM-YYYY")
+
+    # --- Carregar projeto salvo ---
+    with st.sidebar.expander("📂 Projetos salvos"):
+        projetos_salvos = listar_projetos()
+        if projetos_salvos:
+            projeto_escolhido = st.selectbox("Selecione um projeto", projetos_salvos, key="projeto_escolhido")
+            col_load, col_del = st.columns(2)
+            if col_load.button("Carregar"):
+                registro = carregar_projeto(projeto_escolhido)
+                if registro:
+                    st.session_state.nome_projeto = registro["nome"]
+                    st.session_state.data_lancamento = datetime.date.fromisoformat(registro["data_lancamento"])
+                    st.session_state.offsets_df = _offsets_para_df(registro["offsets"])
+                    df_carregado = pd.DataFrame(registro["tarefas"])
+                    df_carregado["Início"] = pd.to_datetime(df_carregado["Início"])
+                    df_carregado["Término"] = pd.to_datetime(df_carregado["Término"])
+                    st.session_state.df = df_carregado
+                    st.session_state.pop("offsets_editor", None)
+                    st.session_state.pop("tarefas_editor", None)
+                    st.rerun()
+            if col_del.button("Excluir"):
+                excluir_projeto(projeto_escolhido)
+                st.rerun()
+        else:
+            st.caption("Nenhum projeto salvo ainda.")
+
+    nome = st.sidebar.text_input("📝 Nome do Projeto", key="nome_projeto")
+    data_lanc = st.sidebar.date_input(
+        "📅 LANÇAMENTO:", value=datetime.date.today(), format="DD-MM-YYYY", key="data_lancamento"
+    )
+
+    # --- Duração das fases (offsets editáveis) ---
+    with st.sidebar.expander("⚙️ Duração das fases (dias)"):
+        if "offsets_df" not in st.session_state:
+            st.session_state.offsets_df = _offsets_para_df(DEFAULT_OFFSETS)
+        st.session_state.offsets_df = st.data_editor(
+            st.session_state.offsets_df,
+            hide_index=True,
+            use_container_width=True,
+            num_rows="fixed",
+            disabled=["Tarefa"],
+            key="offsets_editor",
+        )
+        if st.button("🔄 Resetar para padrão"):
+            _resetar_estado()
+            st.rerun()
 
     st.sidebar.markdown("## Opções de Personalização")
-    color_palettes = {
-        "Default": None,
-        "Viridis": px.colors.sequential.Viridis,
-        "Cividis": px.colors.sequential.Cividis,
-        "Plotly": px.colors.qualitative.Plotly,
-        "Dark2": px.colors.qualitative.Dark2
-    }
+    selected_palette = st.sidebar.selectbox("Selecione a paleta de cores", list(PALETTE_LOOKUP.keys()))
+    color_sequence = PALETTE_LOOKUP[selected_palette]
 
-    if "selected_palette" not in st.session_state:
-        st.session_state.selected_palette = "Default"
-
-    selected_palette = st.sidebar.selectbox("Selecione a paleta de cores", list(color_palettes.keys()))
-
-    if selected_palette != st.session_state.selected_palette:
-        st.session_state.selected_palette = selected_palette
-        st.session_state.gerar_grafico = True
-
-    color_sequence = color_palettes[st.session_state.selected_palette]
     gerar = st.sidebar.button("🚀 GERAR CRONOGRAMA")
 
     st.title("IDBCOLAB - COMITÊ DE PRODUTO")
@@ -209,16 +113,39 @@ def main():
     if nome:
         st.markdown(f"**Projeto:** {nome.upper()}")
 
-    if gerar or ("gerar_grafico" in st.session_state and st.session_state.gerar_grafico):
-        df, _ = calcular_cronograma_macro(data_lanc)
-        st.session_state.data_frame = df
+    if gerar and not nome.strip():
+        st.sidebar.error("Informe o nome do projeto antes de gerar o cronograma.")
+        gerar = False
+
+    if gerar:
+        offsets = _df_para_offsets(st.session_state.offsets_df)
+        df, _ = calcular_cronograma_macro(data_lanc, offsets)
+        st.session_state.df = df
+
+    if "df" in st.session_state:
+        st.markdown("#### Detalhes das fases")
+        st.caption("Edite Responsável, Status e Notas diretamente na tabela abaixo.")
+        edited_df = st.data_editor(
+            st.session_state.df,
+            hide_index=True,
+            use_container_width=True,
+            num_rows="fixed",
+            key="tarefas_editor",
+            column_config={
+                "Tarefa": st.column_config.TextColumn("Tarefa", disabled=True),
+                "Início": st.column_config.DateColumn("Início", format="DD/MM/YYYY", disabled=True),
+                "Término": st.column_config.DateColumn("Término", format="DD/MM/YYYY", disabled=True),
+                "Status": st.column_config.SelectboxColumn("Status", options=STATUS_OPCOES),
+            },
+        )
+        st.session_state.df = edited_df
 
         hoje = datetime.date.today()
         lancamento = data_lanc
-        inicio_projeto = df["Início"].min()
+        inicio_projeto = edited_df["Início"].min()
         inicio_obras = lancamento + datetime.timedelta(days=120)
 
-        fig = criar_grafico_macro(df, data_lanc, color_sequence=color_sequence)
+        fig = criar_grafico_macro(edited_df, data_lanc, color_sequence=color_sequence)
         st.plotly_chart(fig, use_container_width=True, config={"locale": "pt-BR"})
 
         col1, col2, col3, col4 = st.columns(4)
@@ -231,16 +158,32 @@ def main():
         with col4:
             st.metric("**INÍCIO DE OBRAS**", inicio_obras.strftime("%d/%m/%Y"))
 
-        csv_data = df.to_csv(index=False).encode("utf-8-sig")
+        with st.expander("📊 Progresso por fase", expanded=False):
+            hoje_ts = pd.Timestamp(hoje)
+            for _, row in edited_df.iterrows():
+                duracao = (row["Término"] - row["Início"]).days
+                decorrido = (hoje_ts - row["Início"]).days
+                pct = 0 if duracao <= 0 else max(0, min(100, round(decorrido / duracao * 100)))
+                st.progress(pct / 100, text=f"{row['Tarefa']} — {pct}% · {row['Status']}")
+
+        st.sidebar.markdown("## Exportar / Salvar")
+        csv_data = edited_df.to_csv(index=False).encode("utf-8-sig")
+        st.sidebar.download_button("📥 Baixar CSV", csv_data, "cronograma.csv", "text/csv")
         st.sidebar.download_button(
-            "📥 Baixar Cronograma em CSV", csv_data, "cronograma.csv", "text/csv"
+            "📥 Baixar Excel",
+            _exportar_excel(edited_df),
+            "cronograma.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-
-        if "gerar_grafico" in st.session_state:
-            del st.session_state.gerar_grafico
-
+        if st.sidebar.button("💾 Salvar projeto"):
+            if nome.strip():
+                salvar_projeto(nome, data_lanc, _df_para_offsets(st.session_state.offsets_df), edited_df)
+                st.sidebar.success(f"Projeto '{nome}' salvo.")
+            else:
+                st.sidebar.error("Informe o nome do projeto antes de salvar.")
     else:
         st.info("Preencha o nome e a data de lançamento, depois clique em GERAR CRONOGRAMA.")
+
 
 if __name__ == "__main__":
     main()
